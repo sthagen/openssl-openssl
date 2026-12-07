@@ -1187,7 +1187,14 @@ int tls_construct_extensions(SSL_CONNECTION *s, WPACKET *pkt,
 
     /* Add custom extensions first */
 #ifndef OPENSSL_NO_ECH
-    if ((context & SSL_EXT_CLIENT_HELLO) != 0 && s->ext.ech.attempted == 0)
+    /*
+     * With ECH, the outer ClientHello reuses the custom extensions added
+     * to the inner one, so only reset their flags for the inner. That has
+     * to happen for every inner, as after a HelloRetryRequest the flags
+     * would still be set from the first ClientHello.
+     */
+    if ((context & SSL_EXT_CLIENT_HELLO) != 0
+        && (s->ext.ech.attempted == 0 || s->ext.ech.ch_depth == 1))
         /* On the server side with initialise during ClientHello parsing */
         custom_ext_init(&s->cert->custext);
 #else
@@ -1383,6 +1390,12 @@ static int final_server_name(SSL_CONNECTION *s, unsigned int context, int sent)
             s->session_ctx->ext.servername_arg);
 
     /*
+     * The callback may have called SSL_set_SSL_CTX(), which can free the
+     * context we started with. Use the current one from here on.
+     */
+    sctx = SSL_CONNECTION_GET_CTX(s);
+
+    /*
      * For servers, propagate the SNI hostname from the temporary
      * storage in the SSL to the persistent SSL_SESSION, now that we
      * know we accepted it.
@@ -1407,7 +1420,7 @@ static int final_server_name(SSL_CONNECTION *s, unsigned int context, int sent)
      * context, to avoid the confusing situation of having sess_accept_good
      * exceed sess_accept (zero) for the new context.
      */
-    if (SSL_IS_FIRST_HANDSHAKE(s) && sctx != s->session_ctx
+    if (s->server && SSL_IS_FIRST_HANDSHAKE(s) && sctx != s->session_ctx
         && s->hello_retry_request == SSL_HRR_NONE) {
         ssl_tsan_counter(sctx, &sctx->stats.sess_accept);
         ssl_tsan_decr(s->session_ctx, &s->session_ctx->stats.sess_accept);
@@ -1431,7 +1444,7 @@ static int final_server_name(SSL_CONNECTION *s, unsigned int context, int sent)
                 ss->ext.tick_lifetime_hint = 0;
                 ss->ext.tick_age_add = 0;
                 if (!ssl_generate_session_id(s, ss)) {
-                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                    /* SSLfatal() already called */
                     return 0;
                 }
             } else {
@@ -1732,12 +1745,18 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
      */
     if (!s->server
         && !sent) {
-        if ((s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE) == 0) {
-            SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_NO_SUITABLE_KEY_SHARE);
-            return 0;
-        }
+        /*
+         * In a full handshake the ServerHello must carry a key_share, so its
+         * absence is a missing_extension alert (RFC 8446, sections 4.2.8
+         * and 6.2). Only when resuming may the server legitimately omit it,
+         * and then only if we offered psk_ke.
+         */
         if (!s->hit) {
             SSLfatal(s, SSL_AD_MISSING_EXTENSION, SSL_R_NO_SUITABLE_KEY_SHARE);
+            return 0;
+        }
+        if ((s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE) == 0) {
+            SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_NO_SUITABLE_KEY_SHARE);
             return 0;
         }
     }
@@ -2094,7 +2113,7 @@ int tls_psk_do_binder(SSL_CONNECTION *s, const EVP_MD *md,
         binderout = tmpbinder;
 
     if (sctx->propq != NULL)
-        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_PROPERTIES,
+        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_properties,
             (char *)sctx->propq, 0);
     bindersize = hashsize;
     if (EVP_DigestSignInit_ex(mctx, NULL, EVP_MD_get0_name(md), sctx->libctx,
